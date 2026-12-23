@@ -25,7 +25,6 @@ class App:Application{
  base.OnFrameworkInitializationCompleted();
  }
 }
-record Track(string PathName){public string Label=>Path.GetFileName(PathName);}
 record Prefs(List<string> Stars,List<string> Recent);
 public partial class Player:Window{
  [STAThread] public static void Main(){AppBuilder.Configure<App>().UsePlatformDetect().StartWithClassicDesktopLifetime(Environment.GetCommandLineArgs().Skip(1).ToArray());}
@@ -34,14 +33,59 @@ public partial class Player:Window{
  readonly string config=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"FolderPlay","settings.json");
  Prefs prefs=new(new(),new());
  string LastIP=>Path.Combine(Path.GetDirectoryName(config),"speaker.txt");
- async void Diagnostics(object sender,RoutedEventArgs e)=>await Ask(Status.Text+"\n\n"+Engine.Report+"\n\nFor manual connection, open Sonos on your phone → Settings → General Settings → About Your System. Enter the Associated Product IP beside Find rooms.","FolderPlay 1.3 • Connection details");
+ async void Diagnostics(object sender,RoutedEventArgs e)=>await Ask(Status.Text+"\n\n"+Engine.Report+"\n\nFor manual connection, open Sonos on your phone → Settings → General Settings → About Your System. Enter the missing speaker’s own IP beside Find rooms to include it in the search.","FolderPlay 2.1.6 • Connection details");
  string dir="",url="",state="";
+ int coverRequest;
+ async void ShowFolderCover(string folder){
+ int request=++coverRequest;
+#if WINDOWS
+ FolderCover.Visibility=Visibility.Collapsed;
+#else
+ FolderCover.IsVisible=false;
+ (FolderCover.Source as Bitmap)?.Dispose();
+#endif
+ FolderCover.Source=null;
+ if(string.IsNullOrEmpty(folder))return;
+ try{
+ var image=await Task.Run(()=>{
+ var path=FolderCoverPath(folder);
+ if(path==null)return null;
+ using var stream=File.OpenRead(path);
+#if WINDOWS
+ var bitmap=new BitmapImage();
+ bitmap.BeginInit();
+ bitmap.CacheOption=BitmapCacheOption.OnLoad;
+ bitmap.DecodePixelWidth=192;
+ bitmap.StreamSource=stream;
+ bitmap.EndInit();
+ bitmap.Freeze();
+ return bitmap;
+#else
+ return Bitmap.DecodeToWidth(stream,192);
+#endif
+ });
+ if(image==null)return;
+ if(request!=coverRequest){
+#if !WINDOWS
+ image.Dispose();
+#endif
+ return;
+ }
+ Quality(FolderCover);
+ FolderCover.Source=image;
+#if WINDOWS
+ FolderCover.Visibility=Visibility.Visible;
+#else
+ FolderCover.IsVisible=true;
+#endif
+ }catch(Exception ex){Log("Folder cover unavailable • "+ex.GetType().Name);}
+ }
  Track playing;
  Group target;
  bool busy,polling,started;
  int waits,scan;
  Random random=new();
- List<Track> history=new();
+ HashSet<Track> history=new();
  async Task<bool> Ask(string text,string title,bool confirm=false){
  var w=new Window{Title=title,Width=490,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner};
  var panel=new StackPanel{Margin=new Thickness(20),Spacing=14};
@@ -52,12 +96,23 @@ public partial class Player:Window{
  panel.Children.Add(row);w.Content=panel;return await w.ShowDialog<bool>(this);
  }
  public Player(){
- InitializeComponent();
+ InitializeComponent();ConfigureClose();
+ Timeline.AddHandler(InputElement.PointerPressedEvent,(_,_)=>holding=true,RoutingStrategies.Tunnel,true);
+ Timeline.AddHandler(InputElement.PointerReleasedEvent,(_,_)=>holding=false,RoutingStrategies.Tunnel,true);
+ Timeline.AddHandler(InputElement.PointerCaptureLostEvent,(_,_)=>holding=false,RoutingStrategies.Bubble,true);
+ Timeline.ValueChanged+=(_,_)=>{if(!updating&&Timeline.IsEnabled)RequestSeek();};
+ Deactivated+=(_,_)=>holding=false;
  AddHandler(DragDrop.DropEvent,Dropped);
  try{IP.Text=File.ReadAllText(LastIP).Trim();}catch{}
  try{prefs=JsonSerializer.Deserialize<Prefs>(File.ReadAllText(config))??prefs;}catch{}
  Tracks.ItemsSource=queue;
- queue.CollectionChanged+=(_,_)=>Count.Text="Queue   ·   "+queue.Count;
+ queue.CollectionChanged+=(_,change)=>{
+ if(change.OldItems!=null)foreach(Track t in change.OldItems)t.PropertyChanged-=Changed;
+ if(change.NewItems!=null)foreach(Track t in change.NewItems)t.PropertyChanged+=Changed;
+ RefreshCount();
+ };
+ Repeat.Click+=(_,_)=>Repeat.Content=Repeat.IsChecked==true?"Repeat on":"Repeat off";
+ Shuffle.Click+=(_,_)=>history.Clear();
  Places.SelectionChanged+=(_,_)=>{if(Places.SelectedItem is string s)Load(s.Substring(3));};
  RefreshPlaces();
  Deep.Click+=(_,_)=>{if(dir!="")Load(dir);};
@@ -67,7 +122,7 @@ public partial class Player:Window{
  try{var v=await ReadVolume(i==0?g.Lead:g.Members[i-1],i==0);
  if(ReferenceEquals(chosen,g)&&Volumes.SelectedIndex==i)Volume.Value=v;}catch{Status.Text="Could not read the volume.";}
  };
- Loaded+=(_,_)=>{var a=Environment.GetCommandLineArgs().Skip(1).ToArray();if(a.Length>0)Accept(a);Find(null,null);};
+ Loaded+=(_,_)=>{var a=Environment.GetCommandLineArgs().Skip(1).ToArray();if(a.Length>0)Accept(a);Run(()=>Search(IP.Text.Trim(),"",true));};
  var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(950)};timer.Tick+=Poll;timer.Start();
  }
  void RefreshPlaces(){
@@ -87,7 +142,7 @@ public partial class Player:Window{
  try{
  var files=await Task.Run(()=>Files(folder,deep).ToArray());
  if(id!=scan||playing!=null)return;
- dir=folder;LocationLabel.Text=folder;queue.Clear();history.Clear();
+ dir=folder;ShowFolderCover(dir);LocationLabel.Text=folder;queue.Clear();history.Clear();
  foreach(var p in files)queue.Add(new(p));
  prefs.Recent.Remove(dir);prefs.Recent.Insert(0,dir);prefs.Recent.RemoveRange(Math.Min(10,prefs.Recent.Count),Math.Max(0,prefs.Recent.Count-10));RefreshPlaces();
  Status.Text=files.Length==0?"No supported files in this folder. Try Include subfolders.":"Select a room or group and press Play folder.";
@@ -102,14 +157,33 @@ public partial class Player:Window{
  var files=await StorageProvider.OpenFilePickerAsync(new(){AllowMultiple=true,Title="Add audio files"});
  Accept(files.Select(x=>x.TryGetLocalPath()).Where(x=>x!=null).ToArray());
  }
+ bool countPending;
+ async void RefreshCount(){
+ if(countPending)return;
+ countPending=true;
+ await Task.Yield();
+ countPending=false;
+ Count.Text=$"Queue   ·   {queue.Count(t=>t.Included)} of {queue.Count} ticked";
+ }
+ void Changed(object sender,System.ComponentModel.PropertyChangedEventArgs e){
+ RefreshCount();
+ if(sender is Track t){
+ if(t.Included)history.Remove(t);
+ if(t==playing)Status.Text=t.Included?"Current song included.":"This song will finish, then playback will skip unticked songs.";
+ }
+ }
+ void TickAll(object s,RoutedEventArgs e){foreach(var t in queue)t.Included=true;}
+ void TickNone(object s,RoutedEventArgs e){foreach(var t in queue)t.Included=false;}
+ Track Pick(int step)=>Track.Pick(queue,playing,step,Shuffle.IsChecked==true,Repeat.IsChecked==true,history,random);
  void Move(int delta){int i=Tracks.SelectedIndex;if(i>=0&&i+delta>=0&&i+delta<queue.Count){queue.Move(i,i+delta);Tracks.SelectedIndex=i+delta;}}
  void Up(object s,RoutedEventArgs e)=>Move(-1);
  void Down(object s,RoutedEventArgs e)=>Move(1);
  void Remove(object s,RoutedEventArgs e){if(Tracks.SelectedItem is Track t&&t!=playing&&!busy)queue.RemoveAt(Tracks.SelectedIndex);else Status.Text="Stop before removing the current track.";}
- void ClearQueue(object s,RoutedEventArgs e){if(playing==null&&!busy){scan++;queue.Clear();dir="";LocationLabel.Text="Drop a folder or audio files here";}else Status.Text="Stop playback before clearing the queue.";}
+ void ClearQueue(object s,RoutedEventArgs e){if(playing==null&&!busy){scan++;queue.Clear();dir="";ShowFolderCover(dir);LocationLabel.Text="Drop a folder or audio files here";}else Status.Text="Stop playback before clearing the queue.";}
  async void Run(Func<Task> job){
+ if(exiting)return;
  if(busy){Status.Text="Please wait for the previous command.";return;}busy=true;Rooms.IsEnabled=false;
- try{await job();}catch(Exception ex){Status.Text=ex.Message;}finally{busy=false;Rooms.IsEnabled=true;}
+ try{await job();}catch(Exception ex){Log("Command failed • "+ex.GetType().Name);Status.Text=ex.Message;}finally{busy=false;Rooms.IsEnabled=true;}
  }
  Group[] known=Array.Empty<Group>();
  Group chosen;
@@ -117,16 +191,18 @@ public partial class Player:Window{
  static bool Has(Group g,string id)=>g!=null&&g.Members.Any(r=>r.Id==id);
  static Group Locate(Group[] list,string id)=>list.FirstOrDefault(g=>Has(g,id)||g.Lead.Id==id);
  Group Selected()=>chosen??throw new Exception("Tick a room first.");
- void Draw(Group[] list,Group g){
+ void Draw(Group[] list,Group g,bool fullScan=false){
+ if(!fullScan&&list!=known)list=Merge(list,known);
+
  var old=chosen;
  known=list;chosen=g;
  if(target!=null&&g!=null){target=g;server.Allow(g.Members.Append(g.Lead));}
- Rooms.Children.Clear();
+ drawId++;lamps.Clear();refreshLevels.Clear();Rooms.Children.Clear();
  foreach(var room in list.SelectMany(x=>x.Members).OrderBy(x=>x.Name)){
  var box=new CheckBox{Content=room.Name,Tag=room,IsChecked=Has(g,room.Id),Padding=new Thickness(6,0,0,0),Margin=new Thickness(10,9,4,9),VerticalContentAlignment=VerticalAlignment.Center};
- box.Click+=TickRoom;Rooms.Children.Add(box);
+ box.Click+=TickRoom;SpeakerRow(room,box);
  }
- RoomHint.Text=g==null?"Tick a room to choose its Sonos group.":(playing==null?"Selected":state=="PAUSED_PLAYBACK"?"Paused":"Playing")+"  ·  "+g;
+ ShowActivity();RoomHint.Text=g==null?"Tick a room to choose its Sonos group.":(playing==null?"Selected":state=="PAUSED_PLAYBACK"?"Paused":"Playing")+"  ·  "+g;
  if(old?.Lead.Id!=g?.Lead.Id||old?.ToString()!=g?.ToString()){
  Volumes.ItemsSource=g==null?null:new[]{"All rooms in group"}.Concat(g.Members.Select(m=>m.Name));
  Volumes.SelectedIndex=g==null?-1:0;
@@ -140,7 +216,7 @@ public partial class Player:Window{
  if(chosen==null){Draw(known,Locate(known,r.Id));Status.Text="Selected "+chosen;return;}
  var g=chosen;
  if(!add&&g.Members.Length==1){
- if(target!=null){await Call(g.Lead.IP,"Stop");Reset();}
+ if(target!=null){await Release();Reset();}
  Draw(known,null);Status.Text="No rooms selected.";return;
  }
  var anchor=add?g.Lead:g.Members.First(m=>m.Id!=r.Id);
@@ -156,12 +232,15 @@ public partial class Player:Window{
  if(source==null)throw new Exception("Room unavailable. Find rooms again.");
  if(add&&source.Members.Length>1&&await Ask("Move "+r.Name+" out of "+source+"? This changes the other group.","FolderPlay",true)==false){Status.Text="Room selection unchanged.";return;}
  if(add)server.Allow(g.Members.Append(g.Lead).Append(r));
+ if(target!=null)await RequireOwner();
+ Log("Request room "+(add?"join":"leave")+" • "+r.Name);
  await ChangeRoom(g,r,add);
  for(int i=0;i<9;i++){
  await Task.Delay(350);
  actual=await Topology(anchor.IP);
  var next=Locate(actual,anchor.Id);
- if(next!=null&&Has(next,r.Id)==add&&g.Members.Where(m=>m.Id!=r.Id).All(m=>Has(next,m.Id))){
+ if(ConfirmChange(g,next,r,add)){
+ Log("Confirmed room "+(add?"join":"leave")+" • "+r.Name);
  Draw(actual,next);Status.Text=(playing==null?"Selected ":"Current rooms • ")+next;return;
  }
  }
@@ -174,14 +253,14 @@ public partial class Player:Window{
  }
  });
  }
- async Task Search(string address,string select=""){
+ async Task Search(string address,string select="",bool startup=false){
  Status.Text="Looking for Sonos rooms…";
- var list=await Discover(address);
+ retryAt=0;var list=await StartupRooms(address,Path.GetDirectoryName(config),startup);Log("Discovery • "+Report);devices.Clear();
  try{File.WriteAllText(LastIP,IP.Text.Trim());}catch{}
  var next=Locate(list,select??chosen?.Lead.Id);
  if(target!=null&&next==null)throw new Exception("Current playback room missing. Keeping previous selection.");
- Draw(list,next);
- Status.Text=list.Sum(g=>g.Members.Length)+" rooms found. Tick a room to select its group. Ticks change Sonos grouping.";
+ Draw(list,next,true);
+ Status.Text=list.Sum(g=>g.Members.Length)+" rooms found • "+string.Join(", ",list.SelectMany(g=>g.Members).Select(r=>r.Name))+". Scroll the room list to see more.";
  }
  void Find(object s,RoutedEventArgs e)=>Run(()=>Search(IP.Text.Trim(),target?.Lead.Id));
  static async Task<int> ReadVolume(Room r,bool all)=>int.Parse(Get(await Call(r.IP,all?"GetGroupVolume":"GetVolume",all?"":"<Channel>Master</Channel>",all?"GroupRenderingControl":"RenderingControl"),"CurrentVolume"));
@@ -190,10 +269,43 @@ public partial class Player:Window{
  if(Volume.Value>50&&await Ask("Set volume to "+Volume.Value+"?","FolderPlay",true)==false)return;
  if(all)await Call(room.IP,"SnapshotGroupVolume","","GroupRenderingControl");
  await Call(room.IP,all?"SetGroupVolume":"SetVolume",(all?"":"<Channel>Master</Channel>")+"<DesiredVolume>"+level+"</DesiredVolume>",all?"GroupRenderingControl":"RenderingControl");
- Status.Text="Volume updated.";
+ foreach(var update in refreshLevels)update();Status.Text="Volume updated.";
  });
+ int duration,seekVersion;
+ bool updating,holding,pending;
+ string DisplayTime(int seconds)=>seconds>=3600?Stamp(seconds):$"{seconds/60}:{seconds%60:00}";
+ void UpdateTimeline(int elapsed,int length){
+ updating=true;
+ try{
+ duration=Math.Max(0,length);
+ Timeline.IsEnabled=length>1&&elapsed>=0;
+ Timeline.Maximum=Math.Max(1,length);
+ Timeline.Value=Math.Clamp(elapsed,0,duration);
+ Clock.Text=DisplayTime(Math.Max(0,elapsed))+" / "+(duration>0?DisplayTime(duration):"–:––");
+ }finally{updating=false;}
+ }
+ void ResetPosition(){
+ seekVersion++;holding=pending=false;UpdateTimeline(0,0);
+ }
+ async void RequestSeek(){
+ int version=++seekVersion;
+ int destination=Math.Clamp((int)Math.Round(Timeline.Value),0,duration-1);
+ pending=true;
+ Clock.Text=DisplayTime(destination)+" / "+DisplayTime(duration);
+ await Task.Delay(180);
+ while(version==seekVersion&&(holding||busy))await Task.Delay(50);
+ if(version!=seekVersion)return;
+ if(target==null||playing==null){ResetPosition();return;}
+ Run(async()=>{
+ try{
+ await RequireOwner();await SeekTo(target.Lead.IP,destination,duration);lastTime=destination;lastSample=Environment.TickCount64;Log("Seek • "+destination+"s");
+ Status.Text="Playing position • "+DisplayTime(destination);
+ }catch(Exception ex){Status.Text="Unable to seek. "+ex.Message;}
+ finally{if(version==seekVersion){pending=false;seekVersion++;}}
+ });
+ }
  void Reset(){
- server.Clear();playing=null;target=null;url="";state="";PlayButton.Content="Play folder";TitleLine.Text="Ready to play";Detail.Text=Clock.Text="";Art.Source=null;history.Clear();Draw(known,chosen);
+ ResetHealth();ResetPosition();server.Clear();playing=null;target=null;url="";state="";PlayButton.Content="Play folder";TitleLine.Text="Ready to play";Detail.Text=Clock.Text="";Art.Source=null;history.Clear();Draw(known,chosen);
  }
  async Task Start(Track t){
  var g=target??Selected();
@@ -205,67 +317,76 @@ public partial class Player:Window{
  if(!actual.Members.ToHashSet().SetEquals(g.Members))throw new Exception("Room selection changed in Sonos. Check ticks before playing.");
  g=actual;
  }
- target=g;playing=t;RoomHint.Text="Playing  ·  "+g;started=false;waits=0;
+ if(exiting)return;ResetHealth();ResetPosition();target=g;playing=t;RoomHint.Text="Playing  ·  "+g;started=false;waits=0;
  url=await server.Serve(t.PathName,g);
- await Set(g.Lead.IP,url);await Call(g.Lead.IP,"Play","<Speed>1</Speed>");
+ if(exiting)return;await Set(g.Lead.IP,url);if(exiting)return;await Call(g.Lead.IP,"Play","<Speed>1</Speed>");Log("Play • "+g);
  state="PLAYING";PlayButton.Content="Pause";Tracks.SelectedItem=t;Tracks.ScrollIntoView(t);
  TitleLine.Text=Path.GetFileNameWithoutExtension(t.PathName);Detail.Text="";Clock.Text="";Art.Source=null;Status.Text="Playing on "+g;
  try{
  using var tag=TagLib.File.Create(t.PathName);
  TitleLine.Text=tag.Tag.Title??TitleLine.Text;Detail.Text=string.Join("   ·   ",new[]{tag.Tag.FirstPerformer,tag.Tag.Album}.Where(x=>!string.IsNullOrWhiteSpace(x)));
  var bytes=tag.Tag.Pictures.FirstOrDefault()?.Data.Data;
- var jpg=Path.Combine(Path.GetDirectoryName(t.PathName),"folder.jpg");
- if(bytes==null&&File.Exists(jpg))bytes=File.ReadAllBytes(jpg);
+ var cover=bytes==null?await Task.Run(()=>FolderCoverPath(Path.GetDirectoryName(t.PathName))):null;
+ if(cover!=null)bytes=await File.ReadAllBytesAsync(cover);if(playing!=t)return;
  if(bytes!=null){using var ms=new MemoryStream(bytes);Art.Source=Bitmap.DecodeToWidth(ms,180);}
  }catch{}
  }catch{Reset();throw;}
  }
  void Play(object s,RoutedEventArgs e)=>Run(async()=>{
- if(playing==null){if(queue.Count==0)throw new Exception("Open a music folder first.");await Start(queue[Shuffle.IsChecked==true?random.Next(queue.Count):0]);return;}
- bool resume=state=="PAUSED_PLAYBACK";
+ if(playing==null){if(queue.Count==0)throw new Exception("Open a music folder first.");history.Clear();await Start(Pick(1)??throw new Exception("Tick at least one song to play."));return;}
+ await RequireOwner();bool resume=state=="PAUSED_PLAYBACK";
  await Call(target.Lead.IP,resume?"Play":"Pause",resume?"<Speed>1</Speed>":"");state=resume?"PLAYING":"PAUSED_PLAYBACK";PlayButton.Content=resume?"Pause":"Resume";
  });
- void TrackClick(object s,TappedEventArgs e){if(Tracks.SelectedItem is Track t)Run(()=>Start(t));}
- void Stop(object s,RoutedEventArgs e)=>Run(async()=>{try{if(target!=null)await Call(target.Lead.IP,"Stop");}finally{Reset();}Status.Text="Stopped.";});
+ void TrackClick(object s,TappedEventArgs e){if(s is TextBlock {DataContext:Track t}){
+ if(!t.Included){Status.Text="Tick this song before playing it.";return;}
+ Run(()=>Start(t));
+ }}
+ void Stop(object s,RoutedEventArgs e)=>Run(async()=>{try{await Release();}finally{Reset();}Status.Text="Stopped.";});
  async Task Advance(int step){
  if(playing==null)return;
- int n=queue.IndexOf(playing)+step;
- if(Shuffle.IsChecked==true&&step>0){
- history.Add(playing);var left=queue.Except(history).ToArray();
- if(left.Length==0&&Repeat.IsChecked==true){history.Clear();left=queue.ToArray();}
- n=left.Length==0?queue.Count:queue.IndexOf(left[random.Next(left.Length)]);
+ var next=Pick(step);
+ if(next==null){
+ if(state!="STOPPED")await Release();
+ Reset();Status.Text="End of selected songs.";return;
  }
- if(n>=queue.Count&&Repeat.IsChecked!=true){if(state!="STOPPED")await Call(target.Lead.IP,"Stop");Reset();Status.Text="End of queue.";return;}
- await Start(queue[(n+queue.Count)%queue.Count]);
+ await Start(next);
  }
  void Prev(object s,RoutedEventArgs e)=>Run(()=>Advance(-1));
  void Next(object s,RoutedEventArgs e)=>Run(()=>Advance(1));
  async void Poll(object s,EventArgs e){
- if(busy||polling||chosen==null)return;
+ if(exiting||busy||polling||chosen==null||pending||holding||Environment.TickCount64<retryAt)return;
+ int version=seekVersion;
  polling=true;var token=url;
  try{
- if(++refresh%4==0){
+ if(++refresh%4==0||failures>0){
  var previous=chosen;
- var fresh=await Topology(previous.Lead.IP);
- if(busy||token!=url||chosen!=previous)return;
+ var fresh=Merge(await Topology(previous.Lead.IP),known);
+ if(exiting||busy||token!=url||chosen!=previous)return;
  var latest=Locate(fresh,previous.Lead.Id);
  if(latest!=null&&(!latest.Members.ToHashSet().SetEquals(previous.Members)||latest.Lead!=previous.Lead||!known.SelectMany(x=>x.Members).ToHashSet().SetEquals(fresh.SelectMany(x=>x.Members)))){
  Draw(fresh,latest);Status.Text="Rooms updated from Sonos.";
  }
  }
- if(playing==null)return;
+ if(playing==null){if(failures>0){ResetHealth();Status.Text="Room reconnected.";RoomHint.Text="Selected • "+chosen;}return;}
  var ip=target.Lead.IP;
  var tr=await Call(ip,"GetTransportInfo");var pos=await Call(ip,"GetPositionInfo");
- if(busy||token!=url||ip!=target?.Lead.IP)return;
+ if(exiting||busy||token!=url||ip!=target?.Lead.IP||version!=seekVersion||holding||pending)return;
+ if(failures>0){Log("Connection restored • "+ip);failures=0;retryAt=0;Status.Text="Connected • "+target;}
  var uri=Get(pos,"TrackURI");
  if(uri!=""&&uri!="NOT_IMPLEMENTED"&&uri!=url){Reset();Status.Text="Another source took over playback.";return;}
- state=Get(tr,"CurrentTransportState");RoomHint.Text=(state=="PAUSED_PLAYBACK"?"Paused":"Playing")+"  ·  "+target;Clock.Text=Get(pos,"RelTime")+"   /   "+Get(pos,"TrackDuration");
- if(state=="PLAYING"){started=true;PlayButton.Content="Pause";}
- if(state=="PAUSED_PLAYBACK")PlayButton.Content="Resume";
+ state=Get(tr,"CurrentTransportState");ShowActivity();RoomHint.Text=(state=="PAUSED_PLAYBACK"?"Paused":"Playing")+"  ·  "+target;UpdateTimeline(Seconds(Get(pos,"RelTime")),Seconds(Get(pos,"TrackDuration")));
+ if(state=="PLAYING"){
+ lastTime=Seconds(Get(pos,"RelTime"));lastLength=Seconds(Get(pos,"TrackDuration"));lastSample=Environment.TickCount64;
+ started=true;PlayButton.Content="Pause";}
+ if(state=="PAUSED_PLAYBACK"){lastTime=-1;PlayButton.Content="Resume";}
  if(state=="STOPPED"){
- if(started&&Get(tr,"CurrentTransportStatus")!="ERROR_OCCURRED")Run(()=>Advance(1));
+ if(started&&Get(tr,"CurrentTransportStatus")!="ERROR_OCCURRED"){
+ if(Finished(lastLength,lastTime,Environment.TickCount64-lastSample,true)){
+ Run(async()=>{await RequireOwner();await Advance(1);});
+ }else{Log("Stopped before confirmed end of track");Reset();Status.Text="Playback stopped. Queue retained.";}
+ }
  else if(++waits>=5){Reset();Status.Text="Speaker could not play the file. Check private network firewall access and format.";}
  }
- }catch(Exception ex){if(token==url)Status.Text="Playback check failed. "+ex.Message;}finally{polling=false;}
+ }catch(Exception ex){if(!exiting&&!busy&&token==url)Failure(ex);}finally{polling=false;}
  }
 }

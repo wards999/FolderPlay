@@ -12,10 +12,11 @@ foreach(var name in new[]{"10.mp3","2.MP3","nested/test.flac","skip.txt"})File.W
 Check(Engine.Files(folder,false).Count()==2&&Engine.Files(folder,false).First().EndsWith("2.MP3")&&Engine.Files(folder,true).Count()==3,"folder scope, numeric order and filtering");
 using var mock=new HttpListener();mock.Prefixes.Add("http://127.0.0.1:1400/");mock.Start();
 var task=Task.Run(async()=>{
-foreach(var action in new[]{"GetZoneGroupState","SetAVTransportURI","Play","Pause","Stop","SetAVTransportURI","BecomeCoordinatorOfStandaloneGroup","DelegateGroupCoordinationTo"}){
+foreach(var action in new[]{"GetZoneGroupState","SetAVTransportURI","Seek","Play","Pause","Stop","SetAVTransportURI","BecomeCoordinatorOfStandaloneGroup","DelegateGroupCoordinationTo"}){
 var x=await mock.GetContextAsync();
 var doc=XDocument.Parse(await new StreamReader(x.Request.InputStream).ReadToEndAsync());
 Check(x.Request.Headers["SOAPACTION"].Contains("#"+action)&&doc.Descendants().Any(a=>a.Name.LocalName==action),action);
+if(action=="Seek")Check(Engine.Get(doc,"Unit")=="REL_TIME"&&Engine.Get(doc,"Target")=="1:02:03","seek command and time");
 if(action=="DelegateGroupCoordinationTo")Check(Engine.Get(doc,"NewCoordinator")=="B"&&Engine.Get(doc,"RejoinGroup")=="0","handover excludes old coordinator");
 var result=new XElement("Body",new XElement("ZoneGroupState","<ZoneGroups><ZoneGroup Coordinator='A'><ZoneGroupMember UUID='A' ZoneName='Kitchen' Location='http://127.0.0.1:1400/x'/><ZoneGroupMember UUID='B' ZoneName='Study' Location='http://127.0.0.2:1400/x'/></ZoneGroup></ZoneGroups>"));
 var bytes=System.Text.Encoding.UTF8.GetBytes(result.ToString());x.Response.Close(bytes,false);
@@ -24,6 +25,8 @@ var g=(await Engine.Discover("127.0.0.1")).Single();
 Check(g.ToString()=="Kitchen + Study","group topology");
 var e=new Engine();var path=folder+"/10.mp3";var url=await e.Serve(path,g);
 await Engine.Set(g.Lead.IP,url);
+Check(Engine.Seconds("1:02:03.500")==3723&&Engine.Seconds("NOT_IMPLEMENTED")==-1&&Engine.Seconds("0:99:01")==-1,"duration parsing");
+await Engine.SeekTo(g.Lead.IP,3723,4000);
 foreach(var a in new[]{"Play","Pause","Stop"})await Engine.Call(g.Lead.IP,a,a=="Play"?"<Speed>1</Speed>":"");
 var member=new Room("Study","B","127.0.0.1");
 var group=new Group(g.Lead,new[]{g.Lead,member});
@@ -47,3 +50,134 @@ Check((int)(await http.GetAsync(denied)).StatusCode==404,"unselected client");
 Directory.Delete(folder,true);
 Check(Engine.Parse("<ZoneGroupState xmlns='test'><ZoneGroups><ZoneGroup Coordinator='A'><ZoneGroupMember UUID='B' Location='bad'/><ZoneGroupMember UUID='A' ZoneName='Kitchen' Location='http://127.0.0.1:1400/x'/></ZoneGroup></ZoneGroups></ZoneGroupState>").Single().ToString()=="Kitchen","namespaced topology with invalid member");
 try{await Engine.Discover("bad");throw new Exception("accepted invalid input");}catch(Exception ex){Check(ex.Message.Contains("IPv4"),"invalid address feedback");}
+var songs=new[]{new Track("one"),new Track("two"),new Track("one")};
+var seen=new System.Collections.Generic.HashSet<Track>();
+var rng=new Random(11);
+Track Pick(Track t,bool loop=false,bool mixed=false,int step=1)=>Track.Pick(songs,t,step,mixed,loop,seen,rng);
+Check(songs.All(t=>t.Included),"all ticked initially");
+songs[1].Included=false;
+Check(Pick(songs[0])==songs[2],"next skips unticked and preserves duplicates");
+Check(Pick(songs[2],step:-1)==songs[0],"previous skips unticked");
+Check(Pick(songs[2])==null,"repeat off ends");
+Check(Pick(songs[2],true)==songs[0],"repeat on wraps");
+Check(Pick(songs[0],false,true)==songs[2]&&Pick(songs[2],false,true)==null,"shuffle respects selection");
+Check(Pick(songs[2],true,true)==songs[0],"shuffle loops");
+songs[0].Included=false;
+Check(Pick(null)==songs[2]&&Pick(songs[2],true)==songs[2],"repeat one");
+songs[2].Included=false;
+Check(Pick(null)==null&&Pick(songs[2],true,true)==null,"empty selection stops");
+var info=Engine.Describe("<root xmlns='urn:schemas-upnp-org:device-1-0'><device><modelName>Sonos PLAY:3</modelName><softwareVersion>88.2</softwareVersion></device></root>");
+Check(info.Icon==1&&info.Firmware=="88.2","PLAY:3 metadata");
+Check(new Engine.Device("Play:1","").Icon==0&&new Engine.Device("Sonos One SL","").Icon==3,"different PLAY:1 and One images");
+Check(new Engine.Device("Sub Mini","").Icon==11&&new Engine.Device("Sub","").Icon==10,"Sub Mini and Sub");
+Check(Engine.Describe("<root><device/></root>").Icon==15,"unknown device fallback");
+Check(Engine.IsPair("RINCON_A:LF,LF;RINCON_B:RF,RF")&&!Engine.IsPair("A:LF,RF;B:SW")&&!Engine.IsPair(null),"stereo channels");
+var read=Task.Run(async()=>{
+var x=await mock.GetContextAsync();
+Check(x.Request.RawUrl=="/xml/device_description.xml","speaker description path");
+x.Response.Close(System.Text.Encoding.UTF8.GetBytes("<root><device><modelName>Sonos Beam</modelName></device></root>"),false);
+var y=await mock.GetContextAsync();
+var data=XDocument.Parse(await new StreamReader(y.Request.InputStream).ReadToEndAsync());
+Check(y.Request.RawUrl=="/MediaRenderer/RenderingControl/Control"&&Engine.Get(data,"DesiredVolume")=="24"&&Engine.Get(data,"Channel")=="Master","individual volume");
+y.Response.Close(System.Text.Encoding.UTF8.GetBytes("<ok/>"),false);
+});
+Check((await Engine.Identify(g.Lead)).Icon==9,"Beam image");
+await Engine.RoomVolume(g.Lead,24);
+await read;
+Check(Engine.ExplorerCommand(@"C:\My Apps\FolderPlay.exe")=="\"C:\\My Apps\\FolderPlay.exe\" --play-folder \"%1\"","quoted Explorer command");
+Check(Engine.MatchRooms(new[]{g},new[]{"B","A"})==g,"remember exact room set");
+Check(Engine.MatchRooms(new[]{g},new[]{"A"})==null,"no unexpected extra room");
+Check(Engine.MatchRooms(new[]{g},null)==null,"first use requires room selection");
+Check(Engine.MatchRooms(new[]{g},new[]{"A","B","C"})==null,"missing room prevents autoplay");
+Check(Engine.Describe("<root><device><modelNumber>S1</modelNumber></device></root>").Icon==0,"PLAY:1 by model number");
+Check(Engine.Describe("<root><device><modelName>ZonePlayer</modelName><modelNumber>S1</modelNumber></device></root>").Icon==0,"PLAY:1 with generic name");
+Check(Engine.Describe("<device><FriendlyName>Kitchen - Sonos Play:1</FriendlyName></device>").Icon==0,"PLAY:1 by friendly name");
+Check(Engine.Describe("<device><friendlyName>Kitchen</friendlyName></device>").Icon==15,"no guessing from room name");
+var retry=Task.Run(async()=>{
+var attempt=await mock.GetContextAsync();attempt.Response.StatusCode=503;attempt.Response.Close();
+var ok=await mock.GetContextAsync();ok.Response.Close(System.Text.Encoding.UTF8.GetBytes("<root><device><modelNumber>S1</modelNumber></device></root>"),false);
+});
+Check((await Engine.Identify(g.Lead)).Icon==0,"recover from transient model lookup failure");
+await retry;
+using var second=new HttpListener();second.Prefixes.Add("http://127.0.0.2:1400/");second.Start();
+async Task Reply(HttpListener server,string name,string id,string ip){
+ var ctx=await server.GetContextAsync();
+ var state=new XElement("ZoneGroupState",$"<ZoneGroups><ZoneGroup Coordinator='{id}'><ZoneGroupMember UUID='{id}' ZoneName='{name}' Location='http://{ip}:1400/xml/device_description.xml'/></ZoneGroup></ZoneGroups>");
+ ctx.Response.Close(System.Text.Encoding.UTF8.GetBytes(new XElement("Body",state).ToString()),false);
+}
+var reports=Task.WhenAll(Reply(mock,"Study","B","127.0.0.1"),Reply(second,"Kitchen","A","127.0.0.2"));
+var recovered=await Engine.ReadAll(new[]{"127.0.0.1","127.0.0.2","127.0.0.2"});
+await reports.WaitAsync(TimeSpan.FromSeconds(6));
+Check(recovered.Length==2&&recovered.First().ToString()=="Kitchen","recover Kitchen from second speaker without duplicating it");
+Check(Engine.Report.Contains("127.0.0.2 → Kitchen"),"per-speaker diagnostics");
+Check(Engine.Merge(new[]{recovered[1]},recovered).Length==2,"partial refresh retains Kitchen");
+Check(Engine.Merge(new[]{g},recovered).Length==1,"group change replaces earlier separate rooms");
+Check(Engine.LocalAddress("192.168.4.50")&&!Engine.LocalAddress("8.8.8.8")&&!Engine.LocalAddress("not an address"),"manual check private address validation");
+Check(Engine.RetrySeconds(1)==2&&Engine.RetrySeconds(10)==32&&Engine.RetrySeconds(0)==0,"bounded reconnect delay");
+Check(!Engine.Finished(200,34,950,true),"early remote stop preserves queue");
+Check(Engine.Finished(200,199,1120,true)&&!Engine.Finished(200,199,11000,true),"recent end vs stale sample");
+Check(Engine.ConfirmChange(new Group(g.Lead,new[]{g.Lead}),g,g.Members[1],true),"verified join");
+Check(!Engine.ConfirmChange(g,g,g.Members[1],false),"reject unconfirmed departure");
+var ownership=Task.Run(async()=>{
+ foreach(var pair in new[]{("GetPositionInfo","<TrackURI>radio:other</TrackURI>"),("GetPositionInfo","<TrackURI/>"),("GetMediaInfo","<CurrentURI/>"),("GetPositionInfo","<TrackURI>http://local/song</TrackURI>"),("Stop","<ok/>")}){
+ var ctx=await mock.GetContextAsync();
+ Check(ctx.Request.Headers["SOAPACTION"].Contains("#"+pair.Item1),"ownership "+pair.Item1);
+ ctx.Response.Close(System.Text.Encoding.UTF8.GetBytes(pair.Item2),false);
+ }
+});
+const string ours="http://local/song";
+Check(!await Engine.StopOwned(g.Lead.IP,ours),"leave external audio alone");
+Check(!await Engine.StopOwned(g.Lead.IP,ours),"no stop if source unknown");
+Check(await Engine.StopOwned(g.Lead.IP,ours),"stop verified FolderPlay audio");
+await ownership.WaitAsync(TimeSpan.FromSeconds(5));
+await e.Shutdown();
+Check(true,"stream server shut down");
+var prefsDir=Directory.CreateTempSubdirectory().FullName;
+File.WriteAllText(Path.Combine(prefsDir,"speaker-models.json"),"{\"RINCON_A\":\"PLAY:1\"}");
+var store=new SpeakerStore(prefsDir);
+Check(store.Get("RINCON_A")==new SpeakerPreference("PLAY:1","Black"),"migrate previous model override");
+store.Save("RINCON_A",new("PLAY:1","White"));
+store.Save("RINCON_B",new(null,"White"));
+var restart=new SpeakerStore(prefsDir);
+Check(restart.Get("RINCON_A").Colour=="White","white choice survives restart");
+Check(restart.Get("RINCON_B").Model==null,"automatic model preserved");
+var portable=restart.Export();
+var dest=new SpeakerStore(Path.Combine(prefsDir,"other"));
+dest.Save("RINCON_C",new("Beam"));
+dest.Save("RINCON_B",new("One","Black"));
+dest.Import(portable);
+Check(dest.Get("RINCON_C").Model=="Beam"&&dest.Get("RINCON_B")==new SpeakerPreference(null,"White"),"merge portable settings by ID");
+try{dest.Import(portable.Replace("White","Invalid"));throw new Exception("accepted invalid colour");}catch(InvalidDataException){}
+Check(new SpeakerStore(Path.Combine(prefsDir,"other")).Get("RINCON_A").Colour=="White","invalid import keeps existing file");
+Directory.Delete(prefsDir,true);
+foreach(string variant in new[]{"PLAY:1","Sonos Play 1","S1","Play One"}){
+ var device=new Engine.Device(variant,"");
+ Check(device.Artwork("White")==16&&device.Artwork("Black")==0,"PLAY:1 artwork for "+variant);
+}
+Check(new Engine.Device("Sonos One","").Artwork("White")==19,"Sonos One remains distinct");
+
+var cachedRooms=new[]{new Room("","A","192.168.1.5"),new Room("","B","192.168.1.6")};
+var liveRooms=new[]{new Group(cachedRooms[0],cachedRooms)};
+var quick=await Engine.QuickRooms(cachedRooms,"",(ip,ct)=>ip.EndsWith("5")?Task.FromException<Group[]>(new IOException()):Task.FromResult(liveRooms));
+Check(quick==liveRooms,"other live speaker answers if first is offline");
+Check(await Engine.QuickRooms(cachedRooms,"",(ip,ct)=>Task.FromResult(new[]{new Group(cachedRooms[0],cachedRooms[..1])}))==null,"missing remembered room requires full discovery");
+Check(await Engine.QuickRooms(cachedRooms,"192.168.1.12",(ip,ct)=>Task.FromResult(liveRooms))==null,"new manual address requires full discovery");
+Check(await Engine.QuickRooms(new[]{new Room("","A","8.8.8.8")},"",(ip,ct)=>Task.FromResult(liveRooms))==null,"reject public addresses in history");
+Check(await Engine.QuickRooms(cachedRooms,"",async (ip,ct)=>{await Task.Delay(-1,ct);return liveRooms;})==null,"unresponsive rooms time out");
+var coverDir=Directory.CreateTempSubdirectory().FullName;
+Directory.CreateDirectory(Path.Combine(coverDir,"nested"));
+File.WriteAllText(Path.Combine(coverDir,"nested","folder.jpg"),"");
+Check(Engine.FolderCoverPath(coverDir)==null,"ignore nested covers");
+var coverPath=Path.Combine(coverDir,"FoLdEr.JPG");
+File.WriteAllText(coverPath,"");
+Check(Engine.FolderCoverPath(coverDir)!=null,"case insensitive folder artwork");
+File.Delete(coverPath);
+foreach(var artwork in new[]{"CoVeR.PNG","COVER.jpg","Folder.PnG","Folder.JPG"}){
+ var location=Path.Combine(coverDir,artwork);
+ File.WriteAllText(location,"");
+ Check(string.Equals(Engine.FolderCoverPath(coverDir),location,StringComparison.OrdinalIgnoreCase),"cover priority "+artwork);
+}
+File.WriteAllText(Path.Combine(coverDir,"folder.jpg"),"");
+Check(Engine.FolderCoverPath(coverDir)?.ToLowerInvariant()==Path.Combine(coverDir,"folder.jpg").ToLowerInvariant(),"folder.jpg lookup");
+Directory.Delete(coverDir,true);
+Check(Engine.FolderCoverPath(coverDir)==null,"unavailable folder does not block playback");

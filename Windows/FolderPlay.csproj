@@ -1,4 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
 <PropertyGroup><DefaultItemExcludes>$(DefaultItemExcludes);bundle/**;dist/**</DefaultItemExcludes><TargetFramework>net10.0-windows</TargetFramework><ApplicationIcon>FolderPlay.ico</ApplicationIcon><OutputType>WinExe</OutputType><UseWPF>true</UseWPF><UseWindowsForms>true</UseWindowsForms><EnableWindowsTargeting>true</EnableWindowsTargeting><RuntimeIdentifier>win-x64</RuntimeIdentifier><SelfContained>true</SelfContained><PublishSingleFile>true</PublishSingleFile><IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract></PropertyGroup>
 <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App"/><PackageReference Include="TagLibSharp" Version="2.3.0"/></ItemGroup>
-</Project>
+<ItemGroup><EmbeddedResource Include="icons/*.png" LogicalName="%(Filename)%(Extension)"/></ItemGroup></Project>
