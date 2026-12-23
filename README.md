@@ -2,6 +2,10 @@
 
 Play a local folder or mounted network share on Sonos without indexing your music library. The computer serves each selected track over local HTTP. Keep the app open and the computer awake on a trusted network.
 
+![FolderPlay playing Western Shore in Kitchen and Living Room, with a tickable queue and individual volume controls](docs/screenshots/player.png)
+
+*FolderPlay 2.1.6 with sample rooms and music.*
+
 ## Preview downloads
 
 FolderPlay 2.1.6 supports Windows x64 and macOS 15 or later (Apple silicon and Intel). The Windows build is unsigned and the Mac builds are ad hoc signed without Apple notarisation. Physical Sonos playback and Mac hardware testing are still pending.
@@ -33,6 +37,8 @@ Choose Edit next to a room, choose Black or White under Colour, then Done.
 Changes save immediately by Sonos device ID. Colour is a visual preference.
 Automatic model detection stays enabled unless you override the model.
 Black is the default. Model illustrations represent product families.
+
+![Kitchen speaker settings showing the white PLAY:1 preview, model selector and colour selector](docs/screenshots/speaker.png)
 
 Export settings saves a JSON file containing saved device IDs, model overrides
 and colours only. Transfer it to your other computer, click Import settings
